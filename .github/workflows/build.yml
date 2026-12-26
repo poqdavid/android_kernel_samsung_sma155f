@@ -141,12 +141,23 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # Unarchived artifacts can only hold one file, so the zip gets its own
+      - name: Upload recovery zip as Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: |
+            release/*.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Create GitHub Release and Upload Assets
         if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
         uses: softprops/action-gh-release@v3
         with:
           files: |
             release/*.tar
+            release/*.zip
           name: ${{ env.RELEASE_NAME }}
           draft: false
           prerelease: false
@@ -178,7 +189,7 @@ jobs:
           COMMIT_MESSAGE_DECODED="${COMMIT_MESSAGE_DECODED//'%0A'/$'\n'}"
           COMMIT_MESSAGE_DECODED="${COMMIT_MESSAGE_DECODED//'%0D'/$'\r'}"
           export COMMIT_MESSAGE="$COMMIT_MESSAGE_DECODED"
-          python3 ./scripts/telegrambot.py release/*.tar
+          python3 ./scripts/telegrambot.py release/*.tar release/*.zip
         shell: bash
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
