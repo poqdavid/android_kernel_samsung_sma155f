@@ -141,12 +141,23 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Unarchived artifacts can only hold one file, so the zip gets its own
+      # Unarchived artifacts can only hold one file, so each zip gets its own
       - name: Upload recovery zip as Artifact
         uses: actions/upload-artifact@v7
         with:
           path: |
-            release/*.zip
+            release/*_GKI.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      # repack doesn't make one for the LKM build
+      - name: Upload AnyKernel3 zip as Artifact
+        if: ${{ env.VARIANT != 'ksunlkm' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: |
+            release/*_AnyKernel3.zip
           archive: false
           if-no-files-found: error
           retention-days: 14
