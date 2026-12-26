@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0
 #
-# Makes a zip for OrangeFox or TWRP from a release .tar or a boot.img.
+# Makes a flashable zip from a release .tar or a boot.img. The default one is for
+# OrangeFox or TWRP and writes the whole boot.img. --anykernel makes an
+# AnyKernel3 zip, which only swaps the kernel and also works in Kernel Flasher.
 # scripts/repack runs this for every build. Run it by hand to add a zip to a
 # release that only has the .tar.
 
@@ -10,23 +12,42 @@ set -euo pipefail
 # The boot images are built for these; the installer warns on any other
 FIRMWARE="A155FXXS7CYG1 A155FXXS7CYG4 A155FXXU6CYE3 A155MUBU6CYE3 A155FXXU6CYE6 A155FXXU6CYE8"
 BOOT_SIZE=$((64 * 1024 * 1024))
-INSTALLER="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/recovery-zip/update-binary"
+SCRIPTS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+INSTALLER="$SCRIPTS/recovery-zip/update-binary"
+AK3_SCRIPT="$SCRIPTS/recovery-zip/anykernel.sh"
+AK3="$SCRIPTS/bin/AnyKernel3"
+MAGISKBOOT="$SCRIPTS/bin/magiskboot"
 
 die() {
     echo "[ERROR] $*" >&2
     exit 1
 }
 
+ANYKERNEL=false
+SUFFIX=""
+if [[ "${1:-}" == "--anykernel" ]]; then
+    ANYKERNEL=true
+    SUFFIX="_AnyKernel3"
+    shift
+fi
+
 if [[ $# -lt 1 || $# -gt 2 || "$1" == "-h" || "$1" == "--help" ]]; then
-    echo "Usage: $0 <release.tar | boot.img> [output.zip]"
-    echo "  The default output is next to the input, with the same name."
+    echo "Usage: $0 [--anykernel] <release.tar | boot.img> [output.zip]"
+    echo "  --anykernel makes an AnyKernel3 zip instead of the recovery zip."
+    echo "  The default output is next to the input, with the same name"
+    echo "  (plus _AnyKernel3 for --anykernel)."
     exit 1
 fi
 
 SRC=$1
-OUT=$(realpath -m "${2:-${SRC%.*}.zip}")
+OUT=$(realpath -m "${2:-${SRC%.*}$SUFFIX.zip}")
 [[ -f "$SRC" ]] || die "$SRC not found"
-[[ -f "$INSTALLER" ]] || die "$INSTALLER not found"
+if $ANYKERNEL; then
+    [[ -f "$AK3_SCRIPT" ]] || die "$AK3_SCRIPT not found"
+    [[ -f "$AK3/tools/ak3-core.sh" ]] || die "$AK3 not found. Run: ./scripts/sync AnyKernel3"
+else
+    [[ -f "$INSTALLER" ]] || die "$INSTALLER not found"
+fi
 command -v zip >/dev/null || die "zip is not installed. Run: sudo apt install zip"
 
 WORK=$(mktemp -d)
@@ -43,19 +64,56 @@ SIZE=$(stat -c %s "$WORK/boot.img")
 [[ "$SIZE" -eq "$BOOT_SIZE" ]] || die "boot.img is $SIZE bytes, expected $BOOT_SIZE (signed by scripts/repack)"
 
 NAME=$(basename "$OUT" .zip)
-cat > "$WORK/kernel.prop" <<EOF
+STAGE="$WORK/zip"
+mkdir "$STAGE"
+
+make_recovery() {
+    local meta="$STAGE/META-INF/com/google/android"
+
+    cat > "$STAGE/kernel.prop" <<EOF
 name=$NAME
 firmware=$FIRMWARE
 size=$SIZE
 sha256=$(sha256sum < "$WORK/boot.img" | cut -d' ' -f1)
 EOF
+    mv "$WORK/boot.img" "$STAGE/boot.img"
 
-META="$WORK/META-INF/com/google/android"
-mkdir -p "$META"
-install -m 755 "$INSTALLER" "$META/update-binary"
-# Recoveries only run update-binary, but some refuse a zip without this file
-echo "# The installer is update-binary" > "$META/updater-script"
+    mkdir -p "$meta"
+    install -m 755 "$INSTALLER" "$meta/update-binary"
+    # Recoveries only run update-binary, but some refuse a zip without this file
+    echo "# The installer is update-binary" > "$meta/updater-script"
+}
+
+make_anykernel() {
+    mkdir "$WORK/boot"
+    (cd "$WORK/boot" && "$MAGISKBOOT" unpack ../boot.img >/dev/null 2>&1) || die "Could not unpack boot.img"
+    [[ -s "$WORK/boot/kernel" ]] || die "No kernel in boot.img"
+
+    # An LKM build has KernelSU in the ramdisk, and AnyKernel3 only swaps the
+    # kernel, so the zip would install without root and without saying so
+    if "$MAGISKBOOT" cpio "$WORK/boot/ramdisk.cpio" "exists kernelsu.ko" >/dev/null 2>&1; then
+        die "$SRC is a KernelSU LKM build, which can't be an AnyKernel3 zip"
+    fi
+
+    # The license has to be in the zip. The rest of the repo is examples.
+    cp -r "$AK3/META-INF" "$AK3/tools" "$AK3/LICENSE" "$STAGE/"
+    install -m 755 "$AK3_SCRIPT" "$STAGE/anykernel.sh"
+    # Not compressed, so AnyKernel3 packs it the way the phone's own boot is packed
+    mv "$WORK/boot/kernel" "$STAGE/Image"
+    echo "$NAME" > "$STAGE/version"
+    echo "firmware=$FIRMWARE" > "$STAGE/kernel.prop"
+}
+
+if $ANYKERNEL; then
+    make_anykernel
+else
+    make_recovery
+fi
 
 rm -f "$OUT"
-(cd "$WORK" && zip -q -r -X "$OUT" META-INF kernel.prop boot.img)
-echo "[INFO] Recovery zip created at $OUT"
+(cd "$STAGE" && zip -q -r -X "$OUT" .)
+if $ANYKERNEL; then
+    echo "[INFO] AnyKernel3 zip created at $OUT"
+else
+    echo "[INFO] Recovery zip created at $OUT"
+fi
