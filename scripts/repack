@@ -462,8 +462,23 @@ package_zip() {
     fi
 }
 
+# Only swaps the kernel, for Kernel Flasher and people who want to keep their ramdisk
+package_anykernel() {
+    # The LKM build has KernelSU in the ramdisk, which AnyKernel3 doesn't touch
+    if [[ "$KSU_VARIANT" == "ksunlkm" ]]; then
+        info -n "LKM build. Skipping the AnyKernel3 zip."
+        return 0
+    fi
+    
+    info -n "Packaging the AnyKernel3 zip..."
+    if ! bash "${PARENTDIR}/scripts/flashable-zip" --anykernel "${PARENTDIR}/release/${OUTTAR##*/}"; then
+        err -n "Failed to create the AnyKernel3 zip."
+        return 1
+    fi
+}
+
 # Execute all functions
 checks
 unpack
 repack
-package_tar && package_zip
+package_tar && package_zip && package_anykernel
