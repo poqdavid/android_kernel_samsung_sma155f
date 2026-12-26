@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # sync — deterministically resync external
-# repos into patches/ subdirectories. Replaces `git subtree pull`.
+# repos into subdirectories of this one. Replaces `git subtree pull`.
 #
 # Each dependency is fully mirrored from a fresh shallow clone via rsync,
 # so there is no merge step and nothing to partially apply or conflict.
@@ -19,6 +19,7 @@ set -euo pipefail
 DEPS=(
   "kernel_patches|patches/kernel_patches|git@github.com:poqdavid/kernel_patches.git|dev"
   "susfs4ksu|patches/susfs4ksu|https://gitlab.com/simonpunk/susfs4ksu.git|gki-android12-5.10"
+  "AnyKernel3|scripts/bin/AnyKernel3|https://github.com/osm0sis/AnyKernel3.git|master"
 )
 
 FILTER="${1:-}"
