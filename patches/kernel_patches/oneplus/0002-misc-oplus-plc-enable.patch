@@ -1,0 +1,571 @@
+From 4a20ceced122fc8a9c7a5c90cc4a5a8df2a1fe10 Wed Dec 23 19:51:20 2026
+From: fatalcoder524 <11532648+fatalcoder524@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:51:20 +0530
+Subject: [PATCH] misc: enable PLC on the OPLUS V1 charger and fix re-enabling
+ it
+
+The OPLUS V1 charger driver (oplus_chg.ko) contains the complete PLC
+(bypass charging) code, but it cannot be used on sm8475 and sm8550 for two
+reasons.  Solve both from the kernel, without modifying the vendor module.
+
+1. PLC is never enabled
+
+The driver only uses the PLC code if the device tree sets a boolean:
+
+	chip->plc_support = of_property_read_bool(node, "oplus,plc_support");
+
+No V1 sm8475 or sm8550 device tree sets it, and plc_store() returns
+-EINVAL without it.  Add the property to the "qcom,battery-charger" node
+from an early_initcall(), before oplus_chg.ko is loaded.  V2 devices use a
+different compatible and are not changed.
+
+2. PLC reports "on" while the battery keeps charging
+
+After "switch=0" the driver needs about 9 seconds (1 s delayed work plus
+msleep(8000)) to finish, but its status file reads 2 (off) after 1 second.
+A "switch=1" in that window only updates the status and skips the code that
+stops charging.  On a OnePlus 11, 5 seconds after "switch=0":
+
+	status=3 mmi_charging_enable=1, battery charging at 273 mA
+
+It stays like that until PLC is switched off and on again.  With a
+15 second wait, the same test gives mmi_charging_enable=0 and no charge
+current.
+
+The driver creates /sys/class/oplus_chg/common/plc with
+device_create_file(), which is part of this kernel.  Wrap the attribute
+there, so that:
+
+  - an early "switch=1" is delayed until 10 seconds after "switch=0"; the
+    write returns immediately and a later "switch=0" cancels it
+  - if charging is still allowed after switching on, PLC is switched off
+    and on again once
+
+Until a delayed "switch=1" is carried out, the status file reads 4 or 2.
+
+Both parts are built with CONFIG_OPLUS_PLC_ENABLE, which is on by default
+and limited to v5.10 (android12-5.10, sm8475) and v5.15 (android13-5.15,
+sm8550).  Boot with "oplus_plc_enable=0" to leave the device tree alone.
+
+OxygenOS/ColorOS 15 or newer is needed: the V1 driver in the Android 14
+and older vendor sources has no PLC code.
+
+Tested on a device with the stock oplus_chg.ko and a 100 W SVOOC charger.
+"switch=1" was written 3.3 seconds after "switch=0":
+
+	[  258.096] plc_store: switch=0
+	[  261.427] oplus_plc_fix: module still switching off, enabling in 6668 ms
+	[  267.242] enable=2, plc_status=2, mmi_chg=1
+	[  268.266] plc_store: switch=1
+	[  268.391] enable=3, plc_status=3, mmi_chg=0
+---
+ drivers/base/core.c             |   2 +
+ drivers/misc/Kconfig            |  20 +++
+ drivers/misc/Makefile           |   1 +
+ drivers/misc/oplus_plc_enable.c | 186 ++++++++++++++++++++++++++++
+ drivers/misc/oplus_plc_fix.c    | 210 ++++++++++++++++++++++++++++++++
+ include/linux/oplus_plc_fix.h   |  19 +++
+ 6 files changed, 438 insertions(+)
+ create mode 100644 drivers/misc/oplus_plc_enable.c
+ create mode 100644 drivers/misc/oplus_plc_fix.c
+ create mode 100644 include/linux/oplus_plc_fix.h
+
+diff --git a/drivers/base/core.c b/drivers/base/core.c
+index 067b53c..c1f75f7 100644
+--- a/drivers/base/core.c
++++ b/drivers/base/core.c
+@@ -21,6 +21,7 @@
+ #include <linux/notifier.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
++#include <linux/oplus_plc_fix.h>
+ #include <linux/genhd.h>
+ #include <linux/mutex.h>
+ #include <linux/pm_runtime.h>
+@@ -2783,6 +2784,7 @@ int device_create_file(struct device *dev,
+ 	int error = 0;
+ 
+ 	if (dev) {
++		attr = oplus_plc_wrap_attr(dev, attr);
+ 		WARN(((attr->attr.mode & S_IWUGO) && !attr->store),
+ 			"Attribute %s: write permission without 'store'\n",
+ 			attr->attr.name);
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index c096758..995db8d 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -265,6 +265,26 @@ config QCOM_FASTRPC
+ 	  applications DSP processor. Say M if you want to enable this
+ 	  module.
+ 
++config OPLUS_PLC_ENABLE
++	bool "Enable PLC in the OPLUS V1 charger driver (sm8475, sm8550)"
++	depends on OF
++	depends on "$(VERSION).$(PATCHLEVEL)" = "5.10" || "$(VERSION).$(PATCHLEVEL)" = "5.15"
++	default y
++	help
++	  Adds the boolean "oplus,plc_support" to the "qcom,battery-charger"
++	  device tree node during early boot, so that the stock oplus_chg.ko
++	  enables its PLC code.  The module itself is not modified.
++
++	  Also makes switching PLC on shortly after switching it off work;
++	  the stock module then reports PLC as on but keeps charging.
++
++	  Only for android12-5.10 (sm8475) and android13-5.15 (sm8550)
++	  devices that use the V1 charger framework.  V2 devices have no
++	  such node and are not affected.
++
++	  Boot with "oplus_plc_enable=0" to leave the device tree alone.
++	  /proc/oplus_plc_enable shows the current state.
++
+ config SGI_GRU
+ 	tristate "SGI GRU driver"
+ 	depends on X86_UV && SMP
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index a109b9c..359a10f 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -17,6 +17,7 @@ obj-$(CONFIG_TIFM_7XX1)       	+= tifm_7xx1.o
+ obj-$(CONFIG_PHANTOM)		+= phantom.o
+ obj-$(CONFIG_QCOM_COINCELL)	+= qcom-coincell.o
+ obj-$(CONFIG_QCOM_FASTRPC)	+= fastrpc.o
++obj-$(CONFIG_OPLUS_PLC_ENABLE)	+= oplus_plc_enable.o oplus_plc_fix.o
+ obj-$(CONFIG_SENSORS_BH1770)	+= bh1770glc.o
+ obj-$(CONFIG_SENSORS_APDS990X)	+= apds990x.o
+ obj-$(CONFIG_ENCLOSURE_SERVICES) += enclosure.o
+diff --git a/drivers/misc/oplus_plc_enable.c b/drivers/misc/oplus_plc_enable.c
+new file mode 100644
+index 0000000..c39d029
+--- /dev/null
++++ b/drivers/misc/oplus_plc_enable.c
+@@ -0,0 +1,186 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * oplus_plc_enable.c - set "oplus,plc_support" for the OPLUS V1 charger
++ *
++ * The V1 charger driver (oplus_chg.ko) carries the complete PLC code, but only
++ * uses it when the device tree asks for it.  oplus_chg_parse_charger_dt() in
++ * vendor/oplus/kernel/charger/oplus_charger.c does:
++ *
++ *     chip->plc_support = of_property_read_bool(node, "oplus,plc_support");
++ *
++ * None of the V1 sm8475 / sm8550 device trees set that property, so plc_support
++ * is always false.  It cannot be switched on later either: plc_store() returns
++ * -EINVAL before it even parses "adapter_support_mask=" while it is false.
++ *
++ * This adds the property to the live device tree, so the unmodified vendor
++ * module reads plc_support = true.
++ *
++ * ===========================================================================
++ * Which node
++ * ===========================================================================
++ * "node" above is the of_node of the V1 platform driver, which binds to
++ * "qcom,battery-charger" (oplus_battery_sm8450.c and oplus_battery_sm8550.c).
++ *
++ * Devices using the V2 framework (oplus_chg_v2.ko) are left alone: their
++ * overlay changes that same node to "oplus,hal_sm8450", so it does not match.
++ * That is intended.  "oplus,plc_support" is a boolean for V1 only; where V2
++ * uses the name, it is a protocol number on a different node.
++ *
++ * ===========================================================================
++ * What is changed
++ * ===========================================================================
++ *     device tree                  oplus_plc_enable=1    oplus_plc_enable=0
++ *     oplus,plc_support;           ignored               ignored
++ *     oplus,plc_support = <1>;     ignored               ignored
++ *     oplus,plc_support = <0>;     set to true           untouched
++ *     property not present         set to true           untouched
++ *
++ * "Set to true" means an empty property, which is what "oplus,plc_support;"
++ * compiles to in a DTS.
++ *
++ * Note that of_property_read_bool() on v5.10 and v5.15 only tests for presence,
++ * so the vendor driver reads "= <0>" as true even when it is left untouched.
++ *
++ * ===========================================================================
++ * Ordering
++ * ===========================================================================
++ * early_initcall() runs after the device tree is unflattened and before
++ * driver_init(), so before any platform device exists and long before
++ * oplus_chg.ko is loaded from vendor_dlkm.  of_core_init() then exports the
++ * new property in /proc/device-tree together with the original ones.
++ *
++ * ===========================================================================
++ * Boot parameter
++ * ===========================================================================
++ *     oplus_plc_enable=0      disable, leave the device tree untouched
++ *     oplus_plc_enable=1      enabled (default)
++ *
++ * ===========================================================================
++ * Checking the result
++ * ===========================================================================
++ *     dmesg | grep oplus_plc
++ *     cat /proc/oplus_plc_enable
++ *     cat /sys/class/oplus_chg/common/plc
++ *             status=0 means the driver still has plc_support = false,
++ *             1 = no charger, 2 = PLC off, 3 = PLC on, 4 = switching off
++ */
++
++#define pr_fmt(fmt) "oplus_plc: " fmt
++
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/of.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#define PLC_PROP	"oplus,plc_support"
++#define V1_COMPATIBLE	"qcom,battery-charger"
++
++/* not __initdata: also read by plc_proc_show() */
++static bool oplus_plc_enable = true;
++
++static int __init oplus_plc_enable_setup(char *str)
++{
++	if (kstrtobool(str, &oplus_plc_enable))
++		pr_warn("ignoring invalid oplus_plc_enable=%s\n", str);
++
++	return 1;
++}
++__setup("oplus_plc_enable=", oplus_plc_enable_setup);
++
++/* An empty property is true, and so is any value that is not all zero. */
++static bool plc_prop_is_true(const struct property *prop)
++{
++	return !prop->length || memchr_inv(prop->value, 0, prop->length);
++}
++
++static void __init plc_set_support(struct device_node *np)
++{
++	struct property *old, *prop;
++	int rc;
++
++	old = of_find_property(np, PLC_PROP, NULL);
++	if (old && plc_prop_is_true(old)) {
++		pr_info("%pOF: %s is already true, ignored\n", np, PLC_PROP);
++		return;
++	}
++
++	/*
++	 * Allocated per node because the node links it into its own property
++	 * list.  It stays there for the rest of the boot and is never freed.
++	 */
++	prop = kzalloc(sizeof(*prop), GFP_KERNEL);
++	if (!prop)
++		return;
++
++	prop->name = PLC_PROP;
++	prop->value = "";	/* length 0, but not NULL, as in a real DTB */
++
++	/* replaces the property if it exists, adds it if it does not */
++	rc = of_update_property(np, prop);
++	if (rc) {
++		pr_err("%pOF: cannot set %s, rc=%d\n", np, PLC_PROP, rc);
++		kfree(prop);
++		return;
++	}
++
++	pr_info("%pOF: %s set to true (was %s)\n", np, PLC_PROP,
++		old ? "false" : "not present");
++}
++
++static int __init oplus_plc_enable_init(void)
++{
++	struct device_node *np;
++	bool found = false;
++
++	if (!oplus_plc_enable) {
++		pr_info("disabled by oplus_plc_enable=0\n");
++		return 0;
++	}
++
++	for_each_compatible_node(np, NULL, V1_COMPATIBLE) {
++		found = true;
++		plc_set_support(np);
++	}
++
++	if (!found)
++		pr_info("no \"%s\" node, nothing changed\n", V1_COMPATIBLE);
++
++	return 0;
++}
++early_initcall(oplus_plc_enable_init);
++
++/* Reports the live device tree, for when the boot log is already gone. */
++static int plc_proc_show(struct seq_file *m, void *v)
++{
++	struct device_node *np;
++	struct property *prop;
++	const char *state;
++
++	seq_printf(m, "enabled=%d\n", oplus_plc_enable);
++
++	for_each_compatible_node(np, NULL, V1_COMPATIBLE) {
++		prop = of_find_property(np, PLC_PROP, NULL);
++		if (!prop)
++			state = "not present";
++		else if (plc_prop_is_true(prop))
++			state = "true";
++		else
++			state = "false (but read as true by the driver)";
++
++		seq_printf(m, "%pOF: %s=%s\n", np, PLC_PROP, state);
++	}
++
++	return 0;
++}
++
++static int __init oplus_plc_proc_init(void)
++{
++	if (!proc_create_single("oplus_plc_enable", 0444, NULL, plc_proc_show))
++		pr_warn("cannot create /proc/oplus_plc_enable\n");
++
++	return 0;
++}
++late_initcall(oplus_plc_proc_init);
+diff --git a/drivers/misc/oplus_plc_fix.c b/drivers/misc/oplus_plc_fix.c
+new file mode 100644
+index 0000000..2e39f02
+--- /dev/null
++++ b/drivers/misc/oplus_plc_fix.c
+@@ -0,0 +1,210 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * oplus_plc_fix.c - make PLC (bypass charging) switching reliable with the
++ *                   unmodified OPLUS V1 charger module (oplus_chg.ko)
++ *
++ * After "switch=0" the module needs about 9 seconds (1 s delayed work plus
++ * msleep(8000)) before PLC can be enabled again, but its status file already
++ * reads 2 (off) after 1 second.  A "switch=1" in that window is either dropped
++ * or sets status=3 without stopping the battery charge:
++ *
++ *     enable=3, plc_status=3, mmi_chg=1
++ *
++ * The module creates /sys/class/oplus_chg/common/plc with device_create_file(),
++ * which is part of this kernel.  oplus_plc_wrap_attr() is called from there and
++ * substitutes a copy of the attribute whose ->store:
++ *
++ *   - delays a "switch=1" that comes too early until the module is ready; the
++ *     write itself returns immediately, and a later "switch=0" cancels it
++ *   - checks mmi_charging_enable after enabling, and does one off/on cycle if
++ *     the module claims to be on while the battery is still allowed to charge
++ *
++ * Always built in and active together with oplus_plc_enable.c.
++ */
++
++#define pr_fmt(fmt) "oplus_plc_fix: " fmt
++
++#include <linux/device.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/oplus_plc_fix.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++#include <linux/workqueue.h>
++
++#define V1_COMPATIBLE		"qcom,battery-charger"
++#define PLC_SETTLE		(10 * HZ)
++
++/* PLC_STATUS_TYPE in the vendor's oplus_charger.h */
++#define PLC_STATUS_ENABLE	3
++#define PLC_STATUS_WAIT		4
++
++static DEFINE_MUTEX(plc_lock);		/* protects everything below */
++static struct device_attribute plc_orig, plc_wrapped, mmi_orig;
++static struct device *plc_dev, *mmi_dev;
++static char plc_on_cmd[64];
++static bool plc_want_on, plc_settling, plc_repaired;
++static unsigned long plc_ready_at;
++/* ->show() may expect a page aligned buffer of PAGE_SIZE */
++static char plc_page[PAGE_SIZE] __aligned(PAGE_SIZE);
++
++static void plc_on_work_fn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(plc_on_work, plc_on_work_fn);
++
++static int plc_status(void)
++{
++	int val;
++
++	if (plc_orig.show(plc_dev, &plc_orig, plc_page) <= 0 ||
++	    sscanf(plc_page, "status=%d", &val) != 1)
++		return -1;
++
++	return val;
++}
++
++/* PLC reports "on", but the battery is still allowed to charge */
++static bool plc_false_on(void)
++{
++	int mmi_chg;
++
++	if (!mmi_dev || plc_status() != PLC_STATUS_ENABLE)
++		return false;
++
++	if (mmi_orig.show(mmi_dev, &mmi_orig, plc_page) <= 0 ||
++	    kstrtoint(plc_page, 10, &mmi_chg))
++		return false;
++
++	return mmi_chg == 1;
++}
++
++static ssize_t plc_off(const char *buf, size_t count)
++{
++	bool was_on = plc_status() == PLC_STATUS_ENABLE;
++	ssize_t ret = plc_orig.store(plc_dev, &plc_orig, buf, count);
++
++	if (was_on && plc_status() == PLC_STATUS_WAIT) {
++		plc_settling = true;
++		plc_ready_at = jiffies + PLC_SETTLE;
++	}
++
++	return ret;
++}
++
++/* Returns true if the module is not ready and plc_on_work will do it later. */
++static bool plc_defer_on(void)
++{
++	long left = (long)(plc_ready_at - jiffies);
++
++	if (!plc_settling || left <= 0) {
++		plc_settling = false;
++		return false;
++	}
++
++	pr_info("module still switching off, enabling in %u ms\n",
++		jiffies_to_msecs(left));
++	mod_delayed_work(system_wq, &plc_on_work, left);
++
++	return true;
++}
++
++static ssize_t plc_on(const char *buf, size_t count)
++{
++	static const char off_cmd[] = "switch=0|callname=plc_fix";
++	ssize_t ret = plc_orig.store(plc_dev, &plc_orig, buf, count);
++
++	if (ret < 0 || !plc_false_on())
++		return ret;
++
++	if (plc_repaired) {
++		pr_warn("still charging although PLC is on, giving up\n");
++		return ret;
++	}
++
++	pr_info("PLC is on but the battery is charging, retrying\n");
++	plc_repaired = true;
++	plc_off(off_cmd, sizeof(off_cmd) - 1);
++	plc_defer_on();
++
++	return ret;
++}
++
++static void plc_on_work_fn(struct work_struct *work)
++{
++	mutex_lock(&plc_lock);
++	if (plc_want_on && !plc_defer_on())
++		plc_on(plc_on_cmd, strlen(plc_on_cmd));
++	mutex_unlock(&plc_lock);
++}
++
++static ssize_t plc_fix_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	ssize_t ret;
++
++	mutex_lock(&plc_lock);
++	if (!strncmp(buf, "switch=1|callname=", 18)) {
++		strscpy(plc_on_cmd, buf, sizeof(plc_on_cmd));
++		plc_want_on = true;
++		plc_repaired = false;
++		ret = plc_defer_on() ? count : plc_on(buf, count);
++	} else if (!strncmp(buf, "switch=0|callname=", 18)) {
++		/* a work that is already running sees plc_want_on == false */
++		plc_want_on = false;
++		cancel_delayed_work(&plc_on_work);
++		ret = plc_off(buf, count);
++	} else {
++		ret = plc_orig.store(dev, &plc_orig, buf, count);
++	}
++	mutex_unlock(&plc_lock);
++
++	return ret;
++}
++
++static bool plc_is_v1(void)
++{
++	struct device_node *np;
++
++	np = of_find_compatible_node(NULL, NULL, V1_COMPATIBLE);
++	of_node_put(np);
++
++	return np;
++}
++
++/* Called by device_create_file() for every attribute, so bail out early. */
++const struct device_attribute *
++oplus_plc_wrap_attr(struct device *dev, const struct device_attribute *attr)
++{
++	bool is_plc;
++
++	if (!dev->class || !dev->class->name ||
++	    strcmp(dev->class->name, "oplus_chg"))
++		return attr;
++
++	is_plc = !strcmp(attr->attr.name, "plc") &&
++		 !strcmp(dev_name(dev), "common");
++	if (!is_plc && (strcmp(attr->attr.name, "mmi_charging_enable") ||
++			strcmp(dev_name(dev), "battery")))
++		return attr;
++
++	if (!attr->show || !attr->store || !plc_is_v1())
++		return attr;
++
++	mutex_lock(&plc_lock);
++	if (is_plc) {
++		plc_orig = *attr;
++		plc_dev = dev;
++		plc_wrapped = *attr;
++		sysfs_attr_init(&plc_wrapped.attr);
++		plc_wrapped.store = plc_fix_store;
++		attr = &plc_wrapped;
++		pr_info("active\n");
++	} else {
++		mmi_orig = *attr;
++		mmi_dev = dev;
++	}
++	mutex_unlock(&plc_lock);
++
++	return attr;
++}
+diff --git a/include/linux/oplus_plc_fix.h b/include/linux/oplus_plc_fix.h
+new file mode 100644
+index 0000000..9136a4b
+--- /dev/null
++++ b/include/linux/oplus_plc_fix.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_OPLUS_PLC_FIX_H
++#define _LINUX_OPLUS_PLC_FIX_H
++
++struct device;
++struct device_attribute;
++
++#ifdef CONFIG_OPLUS_PLC_ENABLE
++const struct device_attribute *
++oplus_plc_wrap_attr(struct device *dev, const struct device_attribute *attr);
++#else
++static inline const struct device_attribute *
++oplus_plc_wrap_attr(struct device *dev, const struct device_attribute *attr)
++{
++	return attr;
++}
++#endif
++
++#endif /* _LINUX_OPLUS_PLC_FIX_H */
+-- 
+2.47.3
+
