@@ -61,18 +61,19 @@ By flashing this kernel, **YOU** are choosing to make these modifications. If so
 
 ## ✅ Requirements
 
-- 📱 **Samsung Galaxy A15 4G (SM-A155F) only.** Do not flash this on the A15 5G (SM-A156x) or any other model.
+- 📱 **Samsung Galaxy A15 4G (SM-A155F / SM-A155M).** Do not flash this on the A15 5G (SM-A156x), which has a different chip. The recovery `.zip` refuses anything but a Helio G99 and only warns on other G99 devices, but those are untested.
 - 🔓 **Unlocked bootloader** (OEM unlocking enabled).
-- 🧾 **Matching firmware:** current releases are built for **A155FXXS7CYG1 / A155FXXS7CYG4**. The firmware is part of every release name, so compare it with your build number before flashing.
+- 🧾 **Matching firmware:** current releases are made for **A155FXXS7CYG1 / A155FXXS7CYG4 / A155FXXU6CYE3 / A155MUBU6CYE3 / A155FXXU6CYE6 / A155FXXU6CYE8**. Compare these with your build number before flashing.
 - 💾 **A copy of your stock `boot.img`** (from your firmware's AP file) so you can always go back.
 
 ---
 
 ## 📋 Installation Instructions
 
-1. Grab the **.tar** for your variant from the [Releases](https://github.com/poqdavid/android_kernel_samsung_sma155f/releases) page. Releases for all branches are listed together, so use the tag prefix from the [table above](#-available-kernels) to pick the right one.
+1. Grab the **.tar** (Odin) or **.zip** (custom recovery) for your variant from the [Releases](https://github.com/poqdavid/android_kernel_samsung_sma155f/releases) page. Releases for all branches are listed together, so use the tag prefix from the [table above](#-available-kernels) to pick the right one.
 2. Flash it:
    - **Not rooted yet:** flash the `.tar` in Odin's **AP** slot (or extract `boot.img` and flash it with Heimdall).
+   - **OrangeFox or TWRP installed:** back up **Boot** in the recovery, then install the `.zip` there. It holds the same `boot.img` as the `.tar` and replaces the whole boot partition, so a Magisk install is removed.
    - **Already rooted:** extract `boot.img` from the `.tar` and flash it with [Kernel Flasher](https://github.com/fatalcoder524/KernelFlasher) (recommended).
 3. Reboot, then install the matching manager app (KernelSU, KernelSU Next or ReSukiSU).
    - **KernelSU Next LKM:** use the KernelSU Next manager release named in the release title (or newer). For SUSFS, open the manager's **Settings**, tap **Load SUSFS LKM** and turn on **Enable auto load**.
@@ -160,7 +161,9 @@ The repo already ships the stock boot image the releases are built against (`rep
 
 This unpacks the stock `boot.img`, swaps in the freshly built kernel `Image`, re-signs it with a generated AVB key, and packages the result.
 
-**Output:** `release/<kernelsu|kernelsunext|resukisu>_<ksu_version>_susfs_<susfs_version>_A155FXXS7CYG4_A15_GKI.tar` (or `release/stock_optimized_<kernel_version>_A155FXXS7CYG4_A15_GKI.tar`) containing `boot.img`, plus `vbmeta.img.lz4` when `--vbm` is used.
+**Output:** `release/<kernelsu|kernelsunext|resukisu>_<ksu_version>_susfs_<susfs_version>_A155FXXS7CYG4_A15_GKI.tar` (or `release/stock_optimized_<kernel_version>_A155FXXS7CYG4_A15_GKI.tar`) containing `boot.img`, plus `vbmeta.img.lz4` when `--vbm` is used. Next to it is a `.zip` with the same name for OrangeFox and TWRP, with only `boot.img`.
+
+To make that `.zip` for an older release, run `./scripts/flashable-zip <release>.tar`.
 
 For `--ksun-lkm`, `scripts/repack --ksun-lkm` also adds `kernelsu.ko` and KernelSU Next's `ksuinit` to the ramdisk (using the `ksud` of the same release, downloaded once into `scripts/bin/ksud-lkm/`) before signing; the output is `release/kernelsunext_lkm_<ksu_version>_A155FXXS7CYG4_A15_GKI.tar`.
 
@@ -177,7 +180,7 @@ Every branch ships the same workflow, `.github/workflows/build.yml`. The `VARIAN
 
 1. Fork the repo (on the branch you want).
 2. Push a tag, or trigger it manually via **Actions → Run workflow** (`workflow_dispatch`).
-3. It installs deps, runs `build.sh` + `scripts/repack`, uploads the `.tar` as a build artifact (kept for 14 days), and creates a GitHub Release automatically on tagged pushes.
+3. It installs deps, runs `build.sh` + `scripts/repack`, uploads the `.tar` and the `.zip` as build artifacts (kept for 14 days), and creates a GitHub Release automatically on tagged pushes.
 
 Telegram release notifications need the `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` secrets (`TELEGRAM_MESSAGE_THREAD_ID` is optional). Without them the final Telegram step fails, but the Release has already been created by then. Discord notifications are for local builds only, via a `.discord_webhook` file.
 

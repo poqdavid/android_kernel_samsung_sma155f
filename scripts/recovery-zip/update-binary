@@ -1,0 +1,96 @@
+#!/sbin/sh
+# SPDX-License-Identifier: GPL-3.0
+#
+# Recovery installer for the kernel zips made by scripts/flashable-zip.
+# Writes boot.img to the boot partition, the same as the .tar does in Odin.
+
+OUTFD=$2
+ZIP=$3
+TMP=/tmp/a15-kernel
+
+ui() {
+    printf 'ui_print %s\nui_print\n' "$1" >> "/proc/self/fd/$OUTFD"
+}
+
+fail() {
+    ui "! $1"
+    rm -rf "$TMP"
+    exit 1
+}
+
+prop() {
+    sed -n "s/^$1=//p" "$TMP/kernel.prop"
+}
+
+rm -rf "$TMP"
+mkdir -p "$TMP" || fail "Could not create $TMP"
+unzip -o "$ZIP" kernel.prop boot.img -d "$TMP" >/dev/null 2>&1
+[ -s "$TMP/kernel.prop" ] && [ -s "$TMP/boot.img" ] || fail "Could not read the zip. Download it again"
+
+ui " "
+ui "Kernel for the Galaxy A15 4G"
+ui "$(prop name)"
+ui " "
+
+# This kernel is only meant for the Helio G99, so a wrong chip stops the install.
+# The device tree comes from the phone itself, while a ported recovery can carry
+# the wrong platform props.
+# MT8781 is the tablet version of the Helio G99.
+SOC=$(cat /proc/device-tree/compatible 2>/dev/null)
+[ -n "$SOC" ] || SOC=$(getprop ro.boot.hardware)
+[ -n "$SOC" ] || SOC=$(getprop ro.board.platform)
+case "$SOC" in
+    *[Mm][Tt]6789*|*[Mm][Tt]8781*) ui "- Chip: Helio G99" ;;
+    *) fail "This is not a MediaTek Helio G99 device (chip: ${SOC:-unknown}). Nothing was changed" ;;
+esac
+
+# Other phones and firmware can work too, so this only warns
+FIRMWARE=$(getprop ro.boot.bootloader)
+ui "- Firmware: ${FIRMWARE:-unknown}"
+case " $(prop firmware) " in
+    *" ${FIRMWARE:-unknown} "*) ;;
+    *)
+        ui "  WARNING: this kernel is made for:"
+        for fw in $(prop firmware); do
+            ui "    $fw"
+        done
+        ui "  If the device does not start, restore your Boot backup."
+    ;;
+esac
+
+# Most G99 phones from other brands have boot_a and boot_b instead of boot.
+# The suffix is empty on phones with a single boot, like the A15.
+SLOT=$(getprop ro.boot.slot_suffix)
+BOOT=""
+for dev in /dev/block/by-name/boot$SLOT /dev/block/bootdevice/by-name/boot$SLOT /dev/block/platform/*/by-name/boot$SLOT; do
+    if [ -b "$dev" ]; then
+        BOOT=$(readlink -f "$dev")
+        break
+    fi
+done
+[ -n "$BOOT" ] || fail "Could not find the boot partition. Nothing was changed"
+
+SIZE=$(prop size)
+SHA256=$(prop sha256)
+ui "- Checking the image"
+[ "$(sha256sum < "$TMP/boot.img" | cut -d' ' -f1)" = "$SHA256" ] ||
+    fail "boot.img is damaged. Download the zip again. Nothing was changed"
+[ "$(blockdev --getsize64 "$BOOT")" -ge "$SIZE" ] ||
+    fail "boot.img is larger than the boot partition. Nothing was changed"
+
+ui "- Writing the kernel to Boot"
+blockdev --setrw "$BOOT" 2>/dev/null
+dd if="$TMP/boot.img" of="$BOOT" bs=1048576 2>/dev/null ||
+    fail "Writing failed. Do NOT reboot: restore your Boot backup or flash this zip again"
+sync
+
+# Without dropping the cache this would compare RAM with RAM, not the partition
+echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
+ui "- Checking what was written"
+[ "$(head -c "$SIZE" "$BOOT" | sha256sum | cut -d' ' -f1)" = "$SHA256" ] ||
+    fail "Boot does not match the image. Do NOT reboot: restore your Boot backup or flash this zip again"
+
+rm -rf "$TMP"
+ui " "
+ui "Done. Reboot to System."
+exit 0
