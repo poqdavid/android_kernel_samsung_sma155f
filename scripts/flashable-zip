@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0
+#
+# Makes a zip for OrangeFox or TWRP from a release .tar or a boot.img.
+# scripts/repack runs this for every build. Run it by hand to add a zip to a
+# release that only has the .tar.
+
+set -euo pipefail
+
+# The boot images are built for these; the installer warns on any other
+FIRMWARE="A155FXXS7CYG1 A155FXXS7CYG4 A155FXXU6CYE3 A155MUBU6CYE3 A155FXXU6CYE6 A155FXXU6CYE8"
+BOOT_SIZE=$((64 * 1024 * 1024))
+INSTALLER="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/recovery-zip/update-binary"
+
+die() {
+    echo "[ERROR] $*" >&2
+    exit 1
+}
+
+if [[ $# -lt 1 || $# -gt 2 || "$1" == "-h" || "$1" == "--help" ]]; then
+    echo "Usage: $0 <release.tar | boot.img> [output.zip]"
+    echo "  The default output is next to the input, with the same name."
+    exit 1
+fi
+
+SRC=$1
+OUT=$(realpath -m "${2:-${SRC%.*}.zip}")
+[[ -f "$SRC" ]] || die "$SRC not found"
+[[ -f "$INSTALLER" ]] || die "$INSTALLER not found"
+command -v zip >/dev/null || die "zip is not installed. Run: sudo apt install zip"
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+case "$SRC" in
+    *.tar) tar -xf "$SRC" -C "$WORK" boot.img || die "no boot.img in $SRC" ;;
+    *) cp -f "$SRC" "$WORK/boot.img" ;;
+esac
+
+# A wrong or cut-off file here would leave users with a phone that doesn't boot
+[[ "$(head -c 8 "$WORK/boot.img")" == "ANDROID!" ]] || die "$SRC does not hold an Android boot image"
+SIZE=$(stat -c %s "$WORK/boot.img")
+[[ "$SIZE" -eq "$BOOT_SIZE" ]] || die "boot.img is $SIZE bytes, expected $BOOT_SIZE (signed by scripts/repack)"
+
+NAME=$(basename "$OUT" .zip)
+cat > "$WORK/kernel.prop" <<EOF
+name=$NAME
+firmware=$FIRMWARE
+size=$SIZE
+sha256=$(sha256sum < "$WORK/boot.img" | cut -d' ' -f1)
+EOF
+
+META="$WORK/META-INF/com/google/android"
+mkdir -p "$META"
+install -m 755 "$INSTALLER" "$META/update-binary"
+# Recoveries only run update-binary, but some refuse a zip without this file
+echo "# The installer is update-binary" > "$META/updater-script"
+
+rm -f "$OUT"
+(cd "$WORK" && zip -q -r -X "$OUT" META-INF kernel.prop boot.img)
+echo "[INFO] Recovery zip created at $OUT"

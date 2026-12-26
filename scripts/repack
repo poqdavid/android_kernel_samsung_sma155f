@@ -453,8 +453,17 @@ package_tar() {
     return 0
 }
 
+# The same boot.img as a zip, for people who flash from recovery and not Odin
+package_zip() {
+    info -n "Packaging the recovery zip..."
+    if ! bash "${PARENTDIR}/scripts/flashable-zip" "${PARENTDIR}/release/${OUTTAR##*/}"; then
+        err -n "Failed to create the recovery zip."
+        return 1
+    fi
+}
+
 # Execute all functions
 checks
 unpack
 repack
-package_tar
+package_tar && package_zip
